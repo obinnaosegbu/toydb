@@ -1,254 +1,280 @@
+//! On-page layout of nodes. Integers are little-endian. The first
+//! `PAGE_HEADER_SIZE` bytes belong to the page layer and are left zeroed here.
+//!
+//! ```text
+//! leaf:     type u8 | num_keys u16 | next_leaf u64   | entries
+//!           entry:    key_len u8 | value_len u16 | key | value
+//! internal: type u8 | num_keys u16 | first_child u64 | entries
+//!           entry:    key_len u8 | child u64 | key
+//! ```
+//!
+//! Page ID 0 is never a valid child; as `next_leaf` it means "none".
+
 use crate::{
     btree::{
-        btree_node::BTreeNode, node_header::NodeHeader, node_type::NodeType, record_id::RecordId,
-        serialization,
+        btree_node::BTreeNode,
+        internal_node::InternalNode,
+        leaf_node::{LeafEntry, LeafNode},
+        node_type::NodeType,
     },
-    page::{self, PAGE_SIZE, Page, PageId},
+    errors::{DbError, Result},
+    page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageId},
 };
 
-use super::{internal_node::InternalNode, leaf_node::LeafNode, node_header::NODE_HEADER_SIZE};
+/// Copies `data` at `offset` and advances it.
+fn put(bytes: &mut [u8; PAGE_SIZE], offset: &mut usize, data: &[u8]) -> Result<()> {
+    let end = offset
+        .checked_add(data.len())
+        .ok_or(DbError::PageOverflow)?;
 
-const LEAF_METADATA_SIZE: usize = 17;
-const LEAF_ENTRY_SIZE: usize = 20;
-const MAX_LEAF_KEYS: usize = (PAGE_SIZE - LEAF_METADATA_SIZE) / LEAF_ENTRY_SIZE;
-
-const INTERNAL_METADATA_SIZE: usize = 8;
-const INTERNAL_ENTRY_SIZE: usize = 16;
-const MAX_INTERNAL_KEYS: usize = (PAGE_SIZE - INTERNAL_METADATA_SIZE - 8) / INTERNAL_ENTRY_SIZE;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum SerializationError {
-    TooManyKeys,
-    InvalidNodeType,
-    InvalidNextLeafFlag,
-    InvalidData,
+    if end > PAGE_SIZE {
+        return Err(DbError::PageOverflow);
+    }
+    bytes[*offset..end].copy_from_slice(data);
+    *offset = end;
+    Ok(())
 }
 
-pub fn serialize_leaf(node: &LeafNode) -> Result<[u8; PAGE_SIZE], SerializationError> {
+/// Reads `len` bytes at `offset` and advances it.
+fn get<'a>(bytes: &'a [u8; PAGE_SIZE], offset: &mut usize, len: usize) -> Result<&'a [u8]> {
+    let end = offset
+        .checked_add(len)
+        .ok_or(DbError::InvalidPageData("read past end of page"))?;
+
+    if end > PAGE_SIZE {
+        return Err(DbError::InvalidPageData("page data truncated"));
+    }
+
+    let data = &bytes[*offset..end];
+    *offset = end;
+
+    Ok(data)
+}
+
+/// Encodes a leaf, rejecting one that breaks its invariants.
+///
+/// # Errors
+///
+/// `PageOverflow` if it does not fit, otherwise `InvalidPageData`.
+pub fn serialize_leaf(node: &LeafNode) -> Result<[u8; PAGE_SIZE]> {
     let mut bytes = [0u8; PAGE_SIZE];
-    let num_keys = node.num_keys();
 
-    if node.node_header.node_type != NodeType::Leaf {
-        return Err(SerializationError::InvalidNodeType);
+    if node.num_keys() != node.entries.len() {
+        return Err(DbError::InvalidPageData(
+            "leaf: num_keys disagrees with entries",
+        ));
     }
-
-    if num_keys > MAX_LEAF_KEYS {
-        return Err(SerializationError::TooManyKeys);
-    }
-
-    if num_keys != node.record_ids.len()
-        || node.node_header.num_keys as usize != num_keys
-        || node.keys.windows(2).any(|pair| pair[0] >= pair[1])
+    if node
+        .entries
+        .windows(2)
+        .any(|pair| pair[0].key() >= pair[1].key())
     {
-        return Err(SerializationError::InvalidData);
+        return Err(DbError::InvalidPageData(
+            "leaf: keys not strictly increasing",
+        ));
     }
 
-    let header_bytes = node.node_header.serialize();
-    bytes[..NODE_HEADER_SIZE].copy_from_slice(&header_bytes);
-
-    match node.next_leaf {
-        Some(page_id) => {
-            bytes[NODE_HEADER_SIZE] = 1;
-            bytes[NODE_HEADER_SIZE + 1..LEAF_METADATA_SIZE]
-                .copy_from_slice(&page_id.0.to_le_bytes());
-        }
-        None => {
-            bytes[NODE_HEADER_SIZE] = 0;
-        }
+    if node.entries.iter().any(|e| e.key().is_empty()) {
+        return Err(DbError::InvalidPageData("leaf: empty key"));
     }
 
-    let mut offset = LEAF_METADATA_SIZE;
+    if node.next_leaf() == Some(PageId(0)) {
+        return Err(DbError::InvalidPageData("leaf: next_leaf points at page 0"));
+    }
 
-    for (&key, record_id) in node.keys.iter().zip(&node.record_ids) {
-        bytes[offset..offset + 8].copy_from_slice(&key.to_le_bytes());
+    let mut offset = PAGE_HEADER_SIZE;
 
-        offset += 8;
+    put(&mut bytes, &mut offset, &[NodeType::Leaf.to_byte()])?;
+    put(
+        &mut bytes,
+        &mut offset,
+        &(node.entries.len() as u16).to_le_bytes(),
+    )?;
 
-        bytes[offset..offset + 8].copy_from_slice(&record_id.page_id().0.to_le_bytes());
-        offset += 8;
+    match node.next_leaf() {
+        Some(page_id) => put(&mut bytes, &mut offset, &page_id.0.to_le_bytes())?,
+        None => offset += 8, // Already zero.
+    }
 
-        bytes[offset..offset + 4].copy_from_slice(&record_id.slot_id().to_le_bytes());
-        offset += 4;
+    for entry in &node.entries {
+        let key_len = u8::try_from(entry.key().len())
+            .map_err(|_| DbError::InvalidPageData("leaf: key longer than 255 bytes"))?;
+        let value_len = u16::try_from(entry.value().len())
+            .map_err(|_| DbError::InvalidPageData("leaf: value longer than 65535 bytes"))?;
+
+        put(&mut bytes, &mut offset, &[key_len])?;
+        put(&mut bytes, &mut offset, &value_len.to_le_bytes())?;
+        put(&mut bytes, &mut offset, entry.key())?;
+        put(&mut bytes, &mut offset, entry.value())?;
     }
 
     Ok(bytes)
 }
 
-pub fn deserialize_leaf(bytes: [u8; PAGE_SIZE]) -> Result<LeafNode, SerializationError> {
-    let header_bytes: [u8; NODE_HEADER_SIZE] = bytes[..NODE_HEADER_SIZE]
-        .try_into()
-        .map_err(|_| SerializationError::InvalidData)?;
+/// Decodes a leaf, validating as it goes.
+///
+/// # Errors
+///
+/// `InvalidNodeType` if the tag is not a leaf, otherwise `InvalidPageData`.
+pub fn deserialize_leaf(bytes: [u8; PAGE_SIZE]) -> Result<LeafNode> {
+    let mut offset = PAGE_HEADER_SIZE;
 
-    let node_header =
-        NodeHeader::deserialize(header_bytes).ok_or(SerializationError::InvalidNodeType)?;
-
-    if node_header.node_type != NodeType::Leaf {
-        return Err(SerializationError::InvalidNodeType);
+    match NodeType::from_byte(get(&bytes, &mut offset, 1)?[0]) {
+        Some(NodeType::Leaf) => {}
+        _ => return Err(DbError::InvalidNodeType),
     }
 
-    let num_keys = node_header.num_keys as usize;
+    let num_keys = u16::from_le_bytes(get(&bytes, &mut offset, 2)?.try_into().unwrap());
 
-    if num_keys > MAX_LEAF_KEYS {
-        return Err(SerializationError::TooManyKeys);
-    }
+    let next = u64::from_le_bytes(get(&bytes, &mut offset, 8)?.try_into().unwrap());
 
-    let flag = bytes[NODE_HEADER_SIZE];
+    let next_leaf = if next == 0 { None } else { Some(PageId(next)) };
 
-    if flag != 0 && flag != 1 {
-        return Err(SerializationError::InvalidNextLeafFlag);
-    }
-
-    let next_leaf = match flag {
-        1 => {
-            let page_id = u64::from_le_bytes(
-                bytes[NODE_HEADER_SIZE + 1..LEAF_METADATA_SIZE]
-                    .try_into()
-                    .map_err(|_| SerializationError::InvalidData)?,
-            );
-
-            Some(PageId(page_id))
-        }
-        0 => None,
-        _ => return Err(SerializationError::InvalidNextLeafFlag),
-    };
-
-    let mut keys: Vec<u64> = Vec::with_capacity(num_keys);
-    let mut record_ids: Vec<RecordId> = Vec::with_capacity(num_keys);
-
-    let mut offset = LEAF_METADATA_SIZE;
+    let mut node = LeafNode::new();
+    node.set_next_leaf(next_leaf);
 
     for _ in 0..num_keys {
-        let key = u64::from_le_bytes(
-            bytes[offset..offset + 8]
-                .try_into()
-                .map_err(|_| SerializationError::InvalidData)?,
-        );
-        offset += 8;
+        let key_len = get(&bytes, &mut offset, 1)?[0] as usize;
 
-        let page_id = u64::from_le_bytes(
-            bytes[offset..offset + 8]
-                .try_into()
-                .map_err(|_| SerializationError::InvalidData)?,
-        );
-        offset += 8;
+        let value_len =
+            u16::from_le_bytes(get(&bytes, &mut offset, 2)?.try_into().unwrap()) as usize;
 
-        let slot_id = u32::from_le_bytes(
-            bytes[offset..offset + 4]
-                .try_into()
-                .map_err(|_| SerializationError::InvalidData)?,
-        );
-        offset += 4;
-
-        if keys.last().is_some_and(|&previous| previous >= key) {
-            return Err(SerializationError::InvalidData);
+        if key_len == 0 {
+            return Err(DbError::InvalidPageData("leaf: empty key"));
         }
 
-        keys.push(key);
-        record_ids.push(RecordId::new(PageId(page_id), slot_id));
+        let key = get(&bytes, &mut offset, key_len)?.to_vec();
+
+        let value = get(&bytes, &mut offset, value_len)?.to_vec();
+
+        // `insert` would sort silently, so check the on-disk order first.
+        if node
+            .entries
+            .last()
+            .is_some_and(|previous| previous.key() >= key.as_slice())
+        {
+            return Err(DbError::InvalidPageData(
+                "leaf: keys not strictly increasing",
+            ));
+        }
+
+        node.insert(LeafEntry::new(key, value))
+            .map_err(|_| DbError::InvalidPageData("leaf: entry rejected on load"))?;
     }
 
-    Ok(LeafNode {
-        node_header,
-        keys,
-        record_ids,
-        next_leaf,
-    })
+    if node.is_overflow() {
+        return Err(DbError::InvalidPageData("leaf: overflows page"));
+    }
+
+    Ok(node)
 }
 
-pub fn serialize_internal(node: &InternalNode) -> Result<[u8; PAGE_SIZE], SerializationError> {
+/// Encodes an internal node, rejecting one that breaks its invariants.
+///
+/// # Errors
+///
+/// `PageOverflow` if it does not fit, otherwise `InvalidPageData`.
+pub fn serialize_internal(node: &InternalNode) -> Result<[u8; PAGE_SIZE]> {
     let mut bytes = [0u8; PAGE_SIZE];
-    let num_keys = node.num_keys();
 
-    if node.node_header.node_type != NodeType::Internal {
-        return Err(SerializationError::InvalidNodeType);
+    let first_child = node
+        .first_child()
+        .ok_or(DbError::InvalidPageData("internal: missing first child"))?;
+
+    if first_child.0 == 0 {
+        return Err(DbError::InvalidPageData("internal: first child is page 0"));
     }
-
-    if num_keys > MAX_INTERNAL_KEYS {
-        return Err(SerializationError::TooManyKeys);
-    }
-
-    if node.children.len() != num_keys + 1
-        || node.node_header.num_keys as usize != num_keys
-        || node.keys.windows(2).any(|pair| pair[0] >= pair[1])
+    if node
+        .entries()
+        .windows(2)
+        .any(|pair| pair[0].key >= pair[1].key)
     {
-        return Err(SerializationError::InvalidData);
+        return Err(DbError::InvalidPageData(
+            "internal: separators not strictly increasing",
+        ));
+    }
+    if node.entries().iter().any(|e| e.key.is_empty()) {
+        return Err(DbError::InvalidPageData("internal: empty separator"));
+    }
+    if node.entries().iter().any(|e| e.child.0 == 0) {
+        return Err(DbError::InvalidPageData(
+            "internal: child pointer to page 0",
+        ));
     }
 
-    let header_bytes = node.node_header.serialize();
-    bytes[..NODE_HEADER_SIZE].copy_from_slice(&header_bytes);
+    let mut offset = PAGE_HEADER_SIZE;
 
-    let mut offset = INTERNAL_METADATA_SIZE;
+    put(&mut bytes, &mut offset, &[NodeType::Internal.to_byte()])?;
+    put(
+        &mut bytes,
+        &mut offset,
+        &(node.num_keys() as u16).to_le_bytes(),
+    )?;
+    put(&mut bytes, &mut offset, &first_child.0.to_le_bytes())?;
 
-    for key in &node.keys {
-        bytes[offset..offset + 8].copy_from_slice(&key.to_le_bytes());
-        offset += 8;
-    }
+    for entry in node.entries() {
+        let key_len = u8::try_from(entry.key.len())
+            .map_err(|_| DbError::InvalidPageData("internal: separator longer than 255 bytes"))?;
 
-    for child in &node.children {
-        bytes[offset..offset + 8].copy_from_slice(&child.0.to_le_bytes());
-        offset += 8;
+        put(&mut bytes, &mut offset, &[key_len])?;
+        put(&mut bytes, &mut offset, &entry.child.0.to_le_bytes())?;
+        put(&mut bytes, &mut offset, &entry.key)?;
     }
 
     Ok(bytes)
 }
 
-pub fn deserialize_internal(bytes: [u8; PAGE_SIZE]) -> Result<InternalNode, SerializationError> {
-    let header_bytes: [u8; NODE_HEADER_SIZE] = bytes[..NODE_HEADER_SIZE]
-        .try_into()
-        .map_err(|_| SerializationError::InvalidData)?;
+/// Decodes an internal node, validating as it goes.
+///
+/// # Errors
+///
+/// `InvalidNodeType` if the tag is not internal, otherwise `InvalidPageData`.
+pub fn deserialize_internal(bytes: [u8; PAGE_SIZE]) -> Result<InternalNode> {
+    let mut offset = PAGE_HEADER_SIZE;
 
-    let node_header =
-        NodeHeader::deserialize(header_bytes).ok_or(SerializationError::InvalidNodeType)?;
-
-    if node_header.node_type != NodeType::Internal {
-        return Err(SerializationError::InvalidNodeType);
+    match NodeType::from_byte(get(&bytes, &mut offset, 1)?[0]) {
+        Some(NodeType::Internal) => {}
+        _ => return Err(DbError::InvalidNodeType),
     }
 
-    let num_keys = node_header.num_keys as usize;
+    let num_keys = u16::from_le_bytes(get(&bytes, &mut offset, 2)?.try_into().unwrap());
 
-    if num_keys > MAX_INTERNAL_KEYS {
-        return Err(SerializationError::TooManyKeys);
+    let first_child = u64::from_le_bytes(get(&bytes, &mut offset, 8)?.try_into().unwrap());
+
+    if first_child == 0 {
+        return Err(DbError::InvalidPageData("internal: first child is page 0"));
     }
 
-    let mut keys: Vec<u64> = Vec::with_capacity(num_keys);
-    let mut children: Vec<PageId> = Vec::with_capacity(num_keys + 1);
-
-    let mut offset = INTERNAL_METADATA_SIZE;
+    let mut node = InternalNode::new();
+    node.set_first_child(PageId(first_child))
+        .map_err(|_| DbError::InvalidPageData("internal: first child rejected on load"))?;
 
     for _ in 0..num_keys {
-        let key = u64::from_le_bytes(
-            bytes[offset..offset + 8]
-                .try_into()
-                .map_err(|_| SerializationError::InvalidData)?,
-        );
-        offset += 8;
+        let key_len = get(&bytes, &mut offset, 1)?[0] as usize;
 
-        if keys.last().is_some_and(|&previous| previous >= key) {
-            return Err(SerializationError::InvalidData);
+        let child = u64::from_le_bytes(get(&bytes, &mut offset, 8)?.try_into().unwrap());
+
+        if child == 0 {
+            return Err(DbError::InvalidPageData(
+                "internal: child pointer to page 0",
+            ));
         }
 
-        keys.push(key);
+        let key = get(&bytes, &mut offset, key_len)?.to_vec();
+
+        node.insert_separator(key, PageId(child))
+            .map_err(|_| DbError::InvalidPageData("internal: separator rejected on load"))?;
     }
 
-    for _ in 0..num_keys + 1 {
-        let page_id = u64::from_le_bytes(
-            bytes[offset..offset + 8]
-                .try_into()
-                .map_err(|_| SerializationError::InvalidData)?,
-        );
-        offset += 8;
-
-        children.push(PageId(page_id));
+    if node.is_overflow() {
+        return Err(DbError::InvalidPageData("internal: overflows page"));
     }
 
-    Ok(InternalNode {
-        node_header,
-        keys,
-        children,
-    })
+    Ok(node)
 }
 
-pub fn node_to_page(page_id: PageId, node: &BTreeNode) -> Result<Page, SerializationError> {
+/// Builds a page image for `node`.
+pub fn node_to_page(page_id: PageId, node: &BTreeNode) -> Result<Page> {
     let serialization = match node {
         BTreeNode::Leaf(leaf) => serialize_leaf(leaf)?,
         BTreeNode::Internal(internal) => serialize_internal(internal)?,
@@ -261,20 +287,13 @@ pub fn node_to_page(page_id: PageId, node: &BTreeNode) -> Result<Page, Serializa
     Ok(page)
 }
 
-pub fn page_to_node(page: &Page) -> Result<BTreeNode, SerializationError> {
+/// Decodes whichever node type the page holds.
+pub fn page_to_node(page: &Page) -> Result<BTreeNode> {
     let bytes = page.data();
 
-    match NodeType::from_bytes(bytes[0]) {
-        Some(NodeType::Leaf) => {
-            let node = deserialize_leaf(*bytes)?;
-            Ok(BTreeNode::Leaf(node))
-        }
-
-        Some(NodeType::Internal) => {
-            let node = deserialize_internal(*bytes)?;
-            Ok(BTreeNode::Internal(node))
-        }
-
-        None => Err(SerializationError::InvalidNodeType),
+    match NodeType::from_byte(bytes[PAGE_HEADER_SIZE]) {
+        Some(NodeType::Leaf) => Ok(BTreeNode::Leaf(deserialize_leaf(*bytes)?)),
+        Some(NodeType::Internal) => Ok(BTreeNode::Internal(deserialize_internal(*bytes)?)),
+        None => Err(DbError::InvalidNodeType),
     }
 }
